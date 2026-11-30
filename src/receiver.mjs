@@ -6,20 +6,23 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import crypto from 'node:crypto';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { summarize, otelSpan } from './score.mjs';
 import { decodeOtlp } from './protobuf.mjs';
-import { rotate, prune, reader } from './store.mjs';
+import { rotate, prune } from './store.mjs';
+import { openStore } from './db.mjs';
 import { history as hist } from './history.mjs';
 import { sigrankRow } from './sigrank.mjs';
 import { sessionsList, sessionDetail } from './sessions.mjs';
 import { loadConfig } from './config.mjs';
 import { configureClassifier } from './classify.mjs';
 import { usage } from './usage.mjs';
-import { deltas, modelDetail, calc, card, submit } from './extras.mjs';
+import { deltas, modelDetail, calc, card, artifactCard, submit } from './extras.mjs';
 import { gitStatus, gitView } from './git.mjs';
-import { artifactView, artifactScan } from './artifact.mjs';
+import { artifactView, artifactScan, setTagStore } from './artifact.mjs';
+import { makeMasker } from './mask.mjs';
 
 const cfg = loadConfig();
 configureClassifier(cfg.classify);
@@ -77,6 +80,7 @@ function flatten(kind, body) {
 }
 
 // Public leaderboard via the SignalAF MCP endpoint (read-only), cached 5 min per window.
+const pkg = (() => { try { return JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8')); } catch { return {}; } })();
 const BOARD_URL = 'https://signalaf.com/api/plugins/sigrank/mcp';
 const MY_CODENAME = cfg.codename;
 const boardCache = new Map();
@@ -103,25 +107,41 @@ async function boardFetch(win) {
   return data;
 }
 
-// Monthly rollover (never deletes) at start and daily; retention only if retentionDays is set.
-const maintain = () => { try { rotate(out); prune(out, cfg.retentionDays); } catch (e) { console.error(`[maintain] ${e.message}`); } };
+// SQLite row index (src/db.mjs): derived from the JSONL files, rebuilt from them if missing or corrupt, brought up to date incrementally.
+const t0 = performance.now();
+const store = openStore({ dbPath: path.join(path.dirname(out), 'otel.sqlite'), history, out, log: (m) => console.log(m) });
+// Monthly rollover (never deletes) at start and daily; retention only if retentionDays is set. Files that changed are re-synced right after.
+const maintain = () => { try { rotate(out); prune(out, cfg.retentionDays); store.syncAll(); store.ledger.close(); } catch (e) { console.error(`[maintain] ${e.message}`); } };
 maintain(); setInterval(maintain, 36e5).unref();
+setTagStore(store.tags); setInterval(() => { try { store.tags.prune(Date.now() - 14 * 864e5); } catch {} }, 36e5).unref();  // resolved live-call tags (id, time, category name) survive a restart; two weeks is plenty
+// Request-sized garbage (rows streamed out of SQLite) is short-lived but V8 keeps the grown heap: collect after the startup import and
+// 5 s after the last request, so steady RSS tracks live data. Falls back to a no-op if the runtime refuses the flag.
+let gc = () => {}; try {  v8.setFlagsFromString('--expose-gc'); gc = vm.runInNewContext('gc'); } catch {}
+let gcTimer = null; const gcSoon = () => { clearTimeout(gcTimer); gcTimer = setTimeout(gc, 5000); gcTimer.unref(); };
+gc();
+console.log(`[db] ${store.count} rows indexed in ${Math.round(performance.now() - t0)} ms${store.rebuilt ? ' (rebuilt)' : ''}`);
 
 const json = (res, code, d) => res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(d));
-const allRows = reader(history, out);
+const allRows = () => { store.refresh(); return store.rows; };  // stat pass at most once a second; ingest syncs its own append immediately
 // Cache responses per URL; recompute only when the row count changed (entries also expire after 60s (windows) or 10 min).
 const memo = new Map();
+// Bounded by count and bytes (oldest first), so a few big responses cannot pin tens of MB.
+const MEMO_MAX = 200, MEMO_BYTES = 32 << 20; let memoBytes = 0;
+const sizeOf = (e) => (e.r[2] ? e.r[2].length : 0);
+function remember(k, e) {
+  const old = memo.get(k); if (old) { memoBytes -= sizeOf(old); memo.delete(k); }
+  memo.set(k, e); memoBytes += sizeOf(e);
+  while (memo.size > MEMO_MAX || (memoBytes > MEMO_BYTES && memo.size > 1)) { const [fk, fe] = memo.entries().next().value; memo.delete(fk); memoBytes -= sizeOf(fe); }
+}
 function cached(res, u, make) {
   const local = isLocal(res.req);
   const rows = allRows(), days = Number(u.searchParams.get('days') || 0), k = u.pathname + u.search + (local ? '' : '|public'), hit = memo.get(k);
   let r = hit && hit.n === rows.length && Date.now() - hit.at < (days ? 6e4 : 6e5) ? hit.r : null;
-  if (!r) { r = make(rows); if (!local && r[1] === J) r = [r[0], r[1], maskProjects(r[2])]; if (memo.size > 200) memo.clear(); memo.set(k, { n: rows.length, at: Date.now(), r }); }
+  if (!r) { r = make(rows); if (!local && r[1] === J) r = [r[0], r[1], maskProjects(r[2])]; remember(k, { n: rows.length, at: Date.now(), r }); }
   res.writeHead(r[0], r[1]).end(r[2]);
 }
 // Off this machine, project names (cwd folder = repo name) become stable per-process aliases: same project, same alias, no name.
-const PROJECT_KEY = crypto.randomBytes(16);
-const projectAlias = (p) => (p === 'unknown' ? p : 'project ' + crypto.createHmac('sha256', PROJECT_KEY).update(String(p)).digest('hex').slice(0, 4));
-const maskProjects = (body) => JSON.stringify(JSON.parse(body), (k, v) => (k === 'project' && typeof v === 'string' ? projectAlias(v) : v));
+const { mask: maskProjects } = makeMasker();
 // git-local shadow counts (src/git.mjs): answered from cache, never waits on git. Same window and OTel-paired span as the dashboard.
 let spanMemo = { at: 0 };
 const dataSpan = () => { if (Date.now() - spanMemo.at > 6e4) spanMemo = { at: Date.now(), ...otelSpan(allRows()) }; return spanMemo; };
@@ -140,6 +160,7 @@ const LOCAL_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
 const isLocal = (req) => LOCAL_HOST.test(req.headers.host || '') && !req.headers['cf-connecting-ip'] && !req.headers['x-forwarded-for'];
 
 http.createServer(async (req, res) => {
+  gcSoon();
   const u = new URL(req.url, 'http://x');
   if (!isLocal(req) && (req.method !== 'GET' || u.pathname === '/api/config')) { req.resume(); return json(res, 403, { error: 'read-only outside localhost' }); }
   if (req.method === 'POST' && u.pathname === '/api/submit') {
@@ -151,6 +172,14 @@ http.createServer(async (req, res) => {
     const days = Number(u.searchParams.get('days') || 0);
     const sinceMs = days ? Date.now() - days * 864e5 : 0;
     try {
+      // Daily ledger (src/ledger.mjs): stored totals per day / ISO week / month, existing field names only. Local only (no tunnel).
+      if (u.pathname === '/api/ledger') {
+        if (!isLocal(req)) return json(res, 403, { error: 'local only' });
+        const unit = u.searchParams.get('unit') || 'day';
+        if (!['day', 'week', 'month'].includes(unit)) return json(res, 400, { error: 'unit must be day|week|month' });
+        allRows();
+        return json(res, 200, { unit, rows: store.ledger.periods(unit, u.searchParams.get('from') || '', u.searchParams.get('to') || '\uffff') });
+      }
       if (u.pathname === '/api/deltas') return cached(res, u, (rows) => ok(deltas(rows)));
       if (u.pathname === '/api/model') return cached(res, u, (rows) => {
         const d = modelDetail(rows, u.searchParams.get('name') || '', { sinceMs, windowDays: days });
@@ -159,14 +188,17 @@ http.createServer(async (req, res) => {
       if (u.pathname === '/api/calc') return cached(res, u, (rows) => ok(calc(rows, Number(u.searchParams.get('target')) || 0, { sinceMs })));
       if (u.pathname === '/card.svg') return cached(res, u, (rows) => [200, { 'content-type': 'image/svg+xml', 'cache-control': 'max-age=60' },
         card(rows, hist(rows).dailies, { days, theme: u.searchParams.get('theme'), name: cfg.codename })]);
+      if (u.pathname === '/artifact-card.svg') { const w = gitWindows(days);
+        return res.writeHead(200, { 'content-type': 'image/svg+xml', 'cache-control': 'max-age=60' }).end(artifactCard({ days, ...artifactView(allRows(), { since: w.since, paired: w.paired }) }, { days, theme: u.searchParams.get('theme') })); }
       if (u.pathname === '/api/sessions' || u.pathname === '/api/session') return cached(res, u, (rows) => {
         const d = u.pathname === '/api/sessions' ? sessionsList(rows, { sinceMs }) : sessionDetail(rows, u.searchParams.get('id'), { sinceMs });
         return ok(d || {}, d ? 200 : 404);
       });
       if (u.pathname === '/api/sigrank') {
-        if (days !== 1) return json(res, 200, sigrankRow(days));
-        const t = summarize(allRows(), { sinceMs, windowDays: 1 }).total;
-        return json(res, 200, { window: '24h', grade: 'computed', inputs: t.grade, inputGrades: t.grades, row: t.board.logged, t: { output: t.output, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, requests: t.requests, cost: t.cost } });
+        // sigrank-mcp is optional. Without it (or for 24h) the YOU row is computed from live OTel counts for the selected window.
+        if (days !== 1 && cfg.mcpPath) return json(res, 200, sigrankRow(days));
+        const t = summarize(allRows(), { sinceMs, windowDays: days }).total;
+        return json(res, 200, { window: days === 1 ? '24h' : days ? `${days}d` : 'all', source: 'otel', grade: 'computed', inputs: t.grade, inputGrades: t.grades, row: t.board.logged, t: { output: t.output, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, requests: t.requests, cost: t.cost } });
       }
       if (u.pathname === '/api/git') {
         if (!WINDOWS.includes(days)) return json(res, 400, { error: 'days must be one of 0, 1, 7, 30, 90' });
@@ -177,7 +209,8 @@ http.createServer(async (req, res) => {
       // Tier-2 derived artifact measurement (src/artifact.mjs): class x day aggregates from transcript edit payloads. Answers from cache, never waits on the scan.
       if (u.pathname === '/api/artifact') {
         if (!WINDOWS.includes(days)) return json(res, 400, { error: 'days must be one of 0, 1, 7, 30, 90' });
-        const w = gitWindows(days); return json(res, 200, { days, ...artifactView(allRows(), { since: w.since, paired: w.paired }) }); }
+        const w = gitWindows(days), body = JSON.stringify({ days, ...artifactView(allRows(), { since: w.since, paired: w.paired, days }) });
+        return res.writeHead(200, J).end(isLocal(req) ? body : maskProjects(body)); }  // off this machine: project folder names become aliases
       // Claude Code's own /usage panel numbers, reproduced from transcripts.
       if (u.pathname === '/api/usage') return json(res, 200, usage(days));
       if (u.pathname === '/api/summary') return cached(res, u, (rows) => ok({ ...summarize(rows, { sinceMs, windowDays: days }), ...hist(rows) }));
@@ -190,7 +223,7 @@ http.createServer(async (req, res) => {
         return ok({ source: 'otel-cc', window, sinceMs: since, grade: S.total.grade, grades: S.total.grades, total: pick(S.total), models: Object.fromEntries(Object.entries(S.models).map(([k, v]) => [k, pick(v)])) });
       });
       if (u.pathname === '/api/config') return json(res, 200, { port, dataDir: cfg.dataDir, out, codename: cfg.codename, cascadePath: cfg.cascadePath,
-        retentionDays: cfg.retentionDays, allowSubmit: cfg.allowSubmit });
+        retentionDays: cfg.retentionDays, allowSubmit: cfg.allowSubmit, sigrankMcp: !!cfg.mcpPath, version: pkg.version });
     } catch (e) { console.error(`[${u.pathname}] ${e.stack}`); return json(res, 500, { error: e.message }); }
     if (u.pathname === '/api/board') {
       const win = { 1: '7d', 7: '7d', 30: '30d', 90: '90d', 0: 'all' }[u.searchParams.get('days') || '7'] || '7d';
@@ -228,7 +261,7 @@ http.createServer(async (req, res) => {
       const rows = flatten(kind, proto ? decodeOtlp(kind, body) : JSON.parse(body.toString('utf8')));
       // Hook/plugin bookkeeping is ~40% of volume and unused by scoring; skip it.
       const keep = rows.filter((r) => !/claude_code\.(hook_|plugin_loaded|mcp_server_connection|managed_settings)/.test(r.name || ''));
-      if (keep.length) fs.appendFileSync(out, keep.map((r) => JSON.stringify(r)).join('\n') + '\n');
+      if (keep.length) { fs.appendFileSync(out, keep.map((r) => JSON.stringify(r)).join('\n') + '\n'); store.syncFile(out); }
       proto ? res.writeHead(200, { 'content-type': 'application/x-protobuf' }).end() : res.writeHead(200, J).end('{}');
     } catch (e) {
       console.error(`[${kind}] bad payload: ${e.message}`);

@@ -30,6 +30,6 @@ export function loadConfig() {
       fixStreamingUsage: env.SIGRANK_OTEL_BACKFILL_FIX_STREAMING_USAGE === '1' || (env.SIGRANK_OTEL_BACKFILL_FIX_STREAMING_USAGE == null && user.backfill?.fixStreamingUsage === true),
       roots: (env.SIGRANK_OTEL_BACKFILL_ROOTS ? env.SIGRANK_OTEL_BACKFILL_ROOTS.split(':') : Array.isArray(user.backfill?.roots) ? user.backfill.roots : []).filter(Boolean),
     },
-    mcpPath: env.SIGRANK_OTEL_MCP_PATH || user.mcpPath || `${os.homedir()}/Developer/active/SigRank-repos/_02_sigrank-mcp`,
+    mcpPath: env.SIGRANK_OTEL_MCP_PATH || user.mcpPath || null,  // optional: a sigrank-mcp checkout (adds the 7d+ SigRank row and Submit)
   };
 }

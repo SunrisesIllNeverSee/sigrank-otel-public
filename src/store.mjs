@@ -48,10 +48,17 @@ export function prune(out, days, now = Date.now()) {
   return dropped;
 }
 
-// All rows plus a cheap change signature (total row count) for caching.
+// All rows (history, monthly files, live file in that order). The concatenation is cached and, while only the live file
+// (the last part) grows, extended in place instead of rebuilding a new array of every row on each request.
 export function reader(history, out) {
+  let prev = null, all = [];
   return () => {
-    const parts = [history, ...monthFiles(out), out].map(load);
-    return parts.flat();
+    const files = [history, ...monthFiles(out), out], parts = files.map(load), last = parts.length - 1;
+    const same = prev && prev.files.length === files.length && files.every((f, i) => f === prev.files[i]) &&
+      parts.every((p, i) => p === prev.parts[i] && (i === last ? p.length >= prev.lens[i] : p.length === prev.lens[i]));
+    if (same) { const p = parts[last]; for (let i = prev.lens[last]; i < p.length; i++) all.push(p[i]); }
+    else { all = []; for (const p of parts) for (let i = 0; i < p.length; i++) all.push(p[i]); }
+    prev = { files, parts, lens: parts.map((p) => p.length) };
+    return all;
   };
 }

@@ -8,19 +8,63 @@ const { cascade } = await resolveCascade();
 // Typed chars -> tokens (fit from transcripts: N ≈ 0.454·chars − 188 for long prompts; ~3.6 chars/token short).
 export const typedTokens = (chars) => (chars > 500 ? 0.454 * chars - 188 : chars / 3.6);
 
-// Incremental JSONL loader: only parses bytes appended since the last call.
+// Incremental JSONL loader: only parses bytes appended since the last call. Rows are kept slim (see slim()): the full
+// OTLP record (resource attrs, span ids, events, ...) is never read by any consumer, so it is not held in memory.
 const cache = new Map();
+const EMPTY = Object.freeze([]);
+const NOBUF = Buffer.alloc(0);
+const CHUNK = 8 << 20;  // read big files in chunks: never hold the whole file as one buffer plus one string
+
+// Attributes any consumer reads (audited across score, sessions, history, extras, artifact, pricing, export, usage).
+// Everything else is dropped on load. tool_use_id is read only on tool_decision and tool_result rows (the live feed's tags join on it, and it must survive a restart), request_id only on api_request rows.
+const KEEP = new Set(['session.id', 'event.timestamp', 'model', 'query_source', 'input_tokens', 'output_tokens', 'cache_read_tokens',
+  'cache_creation_tokens', 'cost_usd', 'duration_ms', 'ttft_ms', 'prompt_length', 'tool_name', 'success', 'tool_result_size_bytes',
+  'decision', 'type', 'language', 'agent_type', 'subagent.type', 'backfill', 'provenance', 'estimated']);
+// Low-cardinality strings are shared instead of copied per row.
+const INTERN_KEYS = new Set(['session.id', 'model', 'query_source', 'tool_name', 'decision', 'success', 'type', 'language', 'agent_type', 'subagent.type', 'provenance']);
+let pool = new Map();
+const intern = (v) => { if (typeof v !== 'string' || v.length > 80) return v; const h = pool.get(v); if (h !== undefined) return h; if (pool.size > 50000) pool = new Map(); pool.set(v, v); return v; };
+export function slim(r) {
+  if (!r || typeof r !== 'object') return r;
+  const o = { kind: intern(r.kind), name: intern(r.name) };
+  if (r.value !== undefined) o.value = r.value;
+  if (r.time !== undefined) o.time = r.time;
+  if (r.end !== undefined) o.end = r.end;
+  const a = r.attrs;
+  if (a && typeof a === 'object') {
+    const k = {};
+    // tool_use_id stays on every tool_result row (about 50 bytes each): the Artifact page's live feed matches calls to their transcript category by id,
+    // and a row imported after a restart or an index rebuild must carry the same id as it did when it arrived live.
+    for (const key in a) {
+      if (KEEP.has(key) || (key === 'tool_use_id' && (r.name === 'claude_code.tool_decision' || r.name === 'claude_code.tool_result')) || (key === 'request_id' && r.name === 'claude_code.api_request'))
+        k[key] = INTERN_KEYS.has(key) ? intern(a[key]) : a[key];
+    }
+    o.attrs = k;
+  } else if ('attrs' in r) o.attrs = a;
+  return o;
+}
+
 export function load(file) {
-  if (!fs.existsSync(file)) return [];
-  const c = cache.get(file) || { offset: 0, rows: [], tail: '' };
+  if (!fs.existsSync(file)) return EMPTY;
+  const c = cache.get(file) || { offset: 0, rows: [], tail: NOBUF };
   const size = fs.statSync(file).size;
-  if (size < c.offset) Object.assign(c, { offset: 0, rows: [], tail: '' });
+  if (size < c.offset) Object.assign(c, { offset: 0, rows: [], tail: NOBUF });
   if (size > c.offset) {
-    const fd = fs.openSync(file, 'r'); const buf = Buffer.alloc(size - c.offset);
-    fs.readSync(fd, buf, 0, buf.length, c.offset); fs.closeSync(fd);
-    const lines = (c.tail + buf.toString('utf8')).split('\n'); c.tail = lines.pop();
-    for (const l of lines) { if (!l) continue; try { c.rows.push(JSON.parse(l)); } catch {} }
-    c.offset = size;
+    const fd = fs.openSync(file, 'r'); const buf = Buffer.allocUnsafe(Math.min(CHUNK, size - c.offset));
+    try {
+      while (c.offset < size) {
+        const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - c.offset), c.offset);
+        if (!n) break;
+        const data = c.tail.length ? Buffer.concat([c.tail, buf.subarray(0, n)]) : buf.subarray(0, n);
+        let start = 0, nl;
+        while ((nl = data.indexOf(10, start)) !== -1) {
+          if (nl > start) { try { c.rows.push(slim(JSON.parse(data.toString('utf8', start, nl)))); } catch {} }
+          start = nl + 1;
+        }
+        c.tail = Buffer.from(data.subarray(start));  // copy: buf is reused for the next chunk
+        c.offset += n;
+      }
+    } finally { fs.closeSync(fd); }
   }
   cache.set(file, c);
   return c.rows;
@@ -54,11 +98,16 @@ const gblank = () => ({ ...blank(), gr: new Set() });  // + the set of provenanc
 let covMemo = { n: -1 };
 export function otelSpan(rows) {
   if (covMemo.n === rows.length) return covMemo;
+  if (typeof rows.span === 'function') return (covMemo = { n: rows.length, ...rows.span() });  // SQLite-backed row set: answered by two indexed queries
   let otel = Infinity, any = Infinity;
   for (const r of rows) { const ms = msOf(r); if (!ms) continue; if (ms < any) any = ms; if (!r.attrs?.backfill && ms < otel) otel = ms; }
   return (covMemo = { n: rows.length, otel, any });
 }
 const add = (a, b) => { for (const k of Object.keys(blank())) a[k] += b[k] || 0; return a; };
+// [ms, row] pairs with a usable time, ordered by time then file order. minMs null = every row with a time; else ms >= minMs.
+// SQLite-backed row sets stream this in index order; plain arrays are sorted (stable) as before.
+export const byTime = (rows, minMs = null) => (typeof rows.byTime === 'function' ? rows.byTime(minMs)
+  : rows.map((r) => [msOf(r), r]).filter(([ms]) => (minMs == null ? ms : ms >= minMs && ms)).sort((a, b) => a[0] - b[0]));
 export const msOf = (r) => Number(BigInt(r.time || r.end || 0) / 1000000n) || Date.parse(r.attrs?.['event.timestamp'] || '') || 0;
 
 // Who issued an API call: you (main thread), a subagent, compaction, or other harness work.
@@ -126,9 +175,11 @@ export function summarize(rows, { sinceMs = 0, windowDays = 0 } = {}) {
   const day = (ms) => days[localDay(ms)] ??= { ...blank(), src: new Set(), gr: new Set(), added: 0, removed: 0 };
   const tool = (n) => tools[n || 'unknown'] ??= { calls: 0, timed: 0, ok: 0, ms: 0, bytes: 0, accept: 0, reject: 0 };
 
-  for (const r of rows) {
+  const pruneFeed = () => { feed.sort((p, q) => q.ms - p.ms); feed.length = Math.min(feed.length, 80); };  // stable: keeps exactly the top 80 the final sort would keep
+  for (const r of (rows.since ? rows.since(sinceMs) : rows)) {
     const ms = msOf(r);
     if (ms < sinceMs) continue;
+    if (feed.length >= 4096) pruneFeed();
     const a = r.attrs || {}; const sid = a['session.id'] || 'unknown'; const rs = rowSource(r), rg = rowGrade(r);
 
     if (r.kind === 'metrics') {
@@ -149,10 +200,7 @@ export function summarize(rows, { sinceMs = 0, windowDays = 0 } = {}) {
 
     if (r.kind === 'traces') {
       if (r.name === 'claude_code.interaction') pace.interactions++;
-      if (r.name.includes('subagent')) {
-        pace.subagents++;
-        feed.push({ ms, g: rg, kind: 'agent', sid, label: a.agent_type || a['subagent.type'] || 'subagent', detail: 'spawned' });
-      }
+      // Subagents are counted from the claude_code.subagent_completed log only; counting trace spans too would double them.
       if (r.name.includes('compact')) { pace.compactions++; sess(sid, ms).compactions++; feed.push({ ms, g: rg, kind: 'compact', sid, label: 'compaction', detail: '' }); }
       continue;
     }
@@ -191,7 +239,11 @@ export function summarize(rows, { sinceMs = 0, windowDays = 0 } = {}) {
       t.calls++; if (ok) t.ok++;
       if (a.duration_ms !== undefined) { t.timed++; t.ms += +a.duration_ms || 0; } t.bytes += +a.tool_result_size_bytes || 0;
       sess(sid, ms).tools++;
-      feed.push({ ms, g: rg, kind: 'tool', sid, label: a.tool_name, dur: +a.duration_ms || 0, bytes: +a.tool_result_size_bytes || 0, fail: !ok });
+      feed.push({ ms, g: rg, kind: 'tool', sid, id: a.tool_use_id, label: a.tool_name, dur: +a.duration_ms || 0, bytes: +a.tool_result_size_bytes || 0, fail: !ok });
+      continue;
+    } else if (r.name === 'claude_code.subagent_completed') {  // the real subagent signal (trace spans named "subagent" do not exist)
+      pace.subagents++;
+      feed.push({ ms, g: rg, kind: 'agent', sid, label: a.agent_type || a['subagent.type'] || 'subagent', detail: 'completed' });
       continue;
     } else if (r.name === 'claude_code.tool_decision') {
       tool(a.tool_name)[a.decision === 'reject' ? 'reject' : 'accept']++;

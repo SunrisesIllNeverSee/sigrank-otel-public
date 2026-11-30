@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { cascade, summarize, typedTokens, rowSource, mixSource, isHarness, rowGrade, gradeFields } from './score.mjs';
+import { cascade, summarize, typedTokens, rowSource, mixSource, isHarness, rowGrade, gradeFields, byTime } from './score.mjs';
 import { msOf, projectOf } from './sessions.mjs';
 
 const PERIODS = { d30: 30, d60: 60, d90: 90, career: 0 };
@@ -35,9 +35,9 @@ export function deltas(rows) {
 
 // Per-model view. Typed input is credited to the model that answered the prompt (next request in that session).
 export function modelDetail(rows, name, { sinceMs = 0, windowDays = 0 } = {}) {
-  const evs = rows.map((r) => [msOf(r), r]).filter(([ms]) => ms >= sinceMs && ms).sort((a, b) => a[0] - b[0]);
+  const evs = byTime(rows, sinceMs);
   // Accept short names ('opus-5-5') as well as full ones ('claude-opus-5-5').
-  const known = new Set(evs.map(([, r]) => r.attrs?.model).filter(Boolean));
+  const known = rows.models ? rows.models(sinceMs) : new Set([...evs].map(([, r]) => r.attrs?.model).filter(Boolean));
   if (!known.has(name) && known.has(`claude-${name}`)) name = `claude-${name}`;
   const M = {}; const pending = new Map(); const sess = {};
   const blank = () => ({ requests: 0, typed: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, src: new Set(), gr: new Set() });
@@ -104,7 +104,7 @@ export function card(rows, daily, { days = 0, theme = 'dark', name = null } = {}
   const T = THEMES[theme] || THEMES.dark;
   const s = summarize(rows, { sinceMs: days ? Date.now() - days * 864e5 : 0, windowDays: days }); const b = s.total.board.typed;
   const sum = s.total.input + s.total.output + s.total.cacheRead + s.total.cacheWrite;
-  const yv = b ? (b.yield >= 1e4 ? `${(b.yield / 1e3).toFixed(1)}K` : b.yield.toFixed(1)) : '–';
+  const yv = b ? (b.yield >= 1e9 ? `${(b.yield / 1e9).toFixed(2)}B` : b.yield >= 1e6 ? `${(b.yield / 1e6).toFixed(1)}M` : b.yield >= 1e4 ? `${(b.yield / 1e3).toFixed(1)}K` : b.yield.toFixed(1)) : '–';
   const label = days ? `${days}d` : 'all time';
   // model mix bar (x 14..224)
   const ms = Object.entries(s.models).map(([k, v]) => [k.replace('claude-', ''), v.input + v.output + v.cacheRead + v.cacheWrite]).sort((p, q) => q[1] - p[1]);
@@ -135,6 +135,7 @@ ${bars.join('')}${spark}
 const WINDOW = { 7: '7d', 30: '30d', 90: '90d', 0: 'all' };
 export async function submit(rows, cfg, { days = 0, dryRun = true } = {}) {
   const mcp = cfg.mcpPath;
+  if (!mcp) return { status: 501, body: { error: 'Submit needs a local sigrank-mcp checkout. Set mcpPath in ~/.config/sigrank-otel/config.json (or SIGRANK_OTEL_MCP_PATH).' } };
   if (!(days in WINDOW)) return { status: 400, body: { error: `The board has no ${days === 1 ? '24-hour' : days + '-day'} window. Pick 7D, 30D, 90D or All to submit` } };
   let sub, sign, ks;
   const load = async (d) => [await import(`${d}/submit/index.mjs`), await import(`${d}/identity/sign.mjs`), await import(`${d}/identity/keystore.mjs`)];
@@ -172,4 +173,30 @@ export async function submit(rows, cfg, { days = 0, dryRun = true } = {}) {
       headers: { 'content-type': 'application/json', accept: 'application/json', 'x-agent-signature': signature }, body: JSON.stringify(payload) });
     return { status: r.ok ? 200 : 502, body: { window: wk, status: r.ok ? 'sent' : 'rejected', sent: r.ok, http: r.status, ack: await r.json().catch(() => null) } };
   } catch (e) { return { status: 502, body: { window: wk, status: 'error', sent: false, detail: e.message } }; }
+}
+
+// ---- Artifact breakdown share card (520x230 SVG) ----
+// Input: the /api/artifact payload. Shares are fractions of reported output tokens; the residual is by difference.
+export function artifactCard(a, { days = 0, theme = 'dark' } = {}) {
+  const T = THEMES[theme] || THEMES.dark, P = a?.paired;
+  const ff = `font-family="ui-monospace,SFMono-Regular,Menlo,monospace"`;
+  const label = days ? (days === 1 ? 'last 24h' : `last ${days} days`) : 'all time';
+  const head = `<svg xmlns="http://www.w3.org/2000/svg" width="520" height="230" viewBox="0 0 520 230" role="img" aria-label="Where Claude Code output tokens went">
+<rect width="520" height="230" rx="6" fill="${T.bg}" stroke="${T.line}"/>`;
+  if (!P || !P.reportedOutput || !P.shares) return `${head}
+<text x="16" y="30" ${ff} font-size="14" font-weight="700" fill="${T.fg}">Where my Claude Code output tokens went</text>
+<text x="16" y="120" ${ff} font-size="12" fill="${T.mute}">${a?.status === 'pending' ? 'Reading transcripts, try again in a minute.' : 'No output measured in this window yet.'}</text></svg>`;
+  const sh = P.shares, ops = sh.operations || {}, pc = (v) => `${(100 * v).toFixed(v < 0.1 ? 1 : 0)}%`;
+  const parts = [['Files written', sh.artifact || 0, '#7dd3a8'], ['Commands that did work', ops.work || 0, '#6aa8f0'], ['Looking around (read-only)', ops.inspection || 0, '#e6b455'], ...(P.slices ? [['Talking to you and reasoning', (P.slices.talk?.share || 0) + (P.slices.reasoning?.share || 0), '#b58ad6']] : []), ['Planning and everything else (not measured)', Math.max(P.residual?.share || 0, 0), '#6b7280']];
+  const tot = parts.reduce((t, [, v]) => t + v, 0) || 1; let x = 16; const bar = [];
+  for (const [n, v, c] of parts) { const w = (v / tot) * 488; bar.push(`<rect x="${x.toFixed(1)}" y="52" width="${w.toFixed(1)}" height="22" fill="${c}"><title>${esc(n)} ${pc(v)}</title></rect>`); x += w; }
+  const rows = parts.map(([n, v, c], i) => `<rect x="16" y="${96 + i * 24}" width="10" height="10" fill="${c}"/><text x="34" y="${105 + i * 24}" ${ff} font-size="12" fill="${T.fg}">${esc(n)}</text><text x="504" y="${105 + i * 24}" ${ff} font-size="12" font-weight="700" text-anchor="end" fill="${T.fg}">${pc(v)}</text>`).join('\n');
+  const failed = P.operations?.calls?.failed;
+  return `${head}
+<text x="16" y="30" ${ff} font-size="14" font-weight="700" fill="${T.fg}">Where my Claude Code output tokens went</text>
+<text x="504" y="30" ${ff} font-size="10" text-anchor="end" fill="${T.mute}">${esc(label)}</text>
+${bar.join('\n')}
+${rows}
+<text x="16" y="212" ${ff} font-size="10" fill="${T.mute}">${esc(big(P.reportedOutput))} output tokens${failed != null ? ` · ${failed.toLocaleString('en-US')} failed tool calls` : ''} · shares derived from local transcripts</text>
+</svg>`;
 }

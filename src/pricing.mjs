@@ -18,7 +18,7 @@ export const RATES = {
 const LONG = 100e3;
 
 // Exact id first, then the longest known id the model starts with (dated ids like claude-haiku-4-5-20251001).
-const rateOf = (model = '') => RATES[model] ?? RATES[Object.keys(RATES).filter((k) => model.startsWith(k)).sort((a, b) => b.length - a.length)[0]];
+export const rateOf = (model = '') => RATES[model] ?? RATES[Object.keys(RATES).filter((k) => model.startsWith(k)).sort((a, b) => b.length - a.length)[0]];
 
 // null = no price known (the tokens stay unpriced); 0 = a local model, which has no API cost.
 export function estimateCost(model, input, output, cacheWrite, cacheRead) {

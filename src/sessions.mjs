@@ -59,7 +59,6 @@ function build(rows) {
       const m = (a.model || 'unknown').replace('claude-', ''); s.models[m] = (s.models[m] || 0) + i + o + cr + cw;
       const q = a.query_source || ''; if (q.startsWith('agent') || q.includes('subagent')) s.subReq++;
       if (q.includes('compact')) s.compactions++;
-      s.curve.push([ms, o, i + o + cr + cw]);
     } else if (r.name === 'claude_code.user_prompt') { s.prompts++; s.typed += typedTokens(+a.prompt_length || 0); }
     else if (r.name === 'claude_code.tool_result') {
       s.tools++; if (!(a.success === 'true' || a.success === true)) s.toolFail++;
@@ -83,7 +82,7 @@ function build(rows) {
       hitRate: total ? s.cacheRead / (s.cacheRead + s.cacheWrite + s.input || 1) : null,
       models: Object.entries(s.models).sort((p, q) => q[1] - p[1]).map(([m, n]) => ({ m, n })),
       topTools: Object.entries(s.toolNames).sort((p, q) => q[1] - p[1]).slice(0, 8).map(([t, n]) => ({ t, n })),
-      curve: s.curve.sort((p, q) => p[0] - q[0]),
+      curve: null,  // filled per session by sessionDetail (curveOf): keeping every request point of every session in the memo is what grew with history
       eligible: s.prompts >= ELIGIBLE.prompts && s.requests >= ELIGIBLE.requests,
     });
   }
@@ -118,6 +117,17 @@ export function sessionsList(rows, { sinceMs = 0 } = {}) {
     sessions: all.sort((p, q) => q.last - p.last).map(lite) };
 }
 
+// Request points [ms, output, total] of one session, time-sorted (stable): same rows build() used to collect for every session.
+function curveOf(rows, id) {
+  const curve = [];
+  for (const r of (rows.bySession ? rows.bySession(id) : rows)) {
+    const a = r.attrs || {}; if (a['session.id'] !== id || r.name !== 'claude_code.api_request' || isHarness(a.query_source)) continue;
+    const i = +a.input_tokens || 0, o = +a.output_tokens || 0, cr = +a.cache_read_tokens || 0, cw = +a.cache_creation_tokens || 0;
+    curve.push([msOf(r), o, i + o + cr + cw]);
+  }
+  return curve.sort((p, q) => p[0] - q[0]);
+}
+
 export function sessionDetail(rows, id, { sinceMs = 0 } = {}) {
   const all = build(rows).filter((s) => s.last >= sinceMs || s.id === id);
   const s = all.find((x) => x.id === id); if (!s) return null;
@@ -130,7 +140,7 @@ export function sessionDetail(rows, id, { sinceMs = 0 } = {}) {
     return { k, label, dir, avg, val, diff: val != null && avg != null ? val - avg : null, pct: pctOf(sorted[k], val) };
   });
   // Downsample the request curve to ≤120 cumulative points.
-  let co = 0, ct = 0; const cum = s.curve.map(([ms, o, t]) => [ms, (co += o), (ct += t)]);
+  let co = 0, ct = 0; const cum = curveOf(rows, id).map(([ms, o, t]) => [ms, (co += o), (ct += t)]);
   const step = Math.max(1, Math.ceil(cum.length / 120)); const curve = cum.filter((_, i) => i % step === 0 || i === cum.length - 1);
   const sameProject = pool.filter((x) => x.project === s.project).sort((p, q) => (q.yield ?? -1) - (p.yield ?? -1));
   const ids = all.sort((p, q) => q.last - p.last).map((x) => x.id); const i = ids.indexOf(id);

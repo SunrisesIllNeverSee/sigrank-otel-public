@@ -2,6 +2,8 @@
 // Backfill history from Claude Code transcripts (~/.claude/projects/**/*.jsonl) into the receiver's row format.
 // Emits api_request, user_prompt and tool_result rows for everything BEFORE live telemetry began, so nothing double counts.
 // Usage: node backfill.mjs [live=../data/otel.jsonl] [out=../data/backfill.jsonl]
+// NOT documented in the README or help until issue #23 is fixed: dedupe covers only otel.jsonl, not the rotated otel-YYYY-MM.jsonl files,
+// so running it after a month rollover double-counts. Internal use only for now.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';

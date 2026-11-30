@@ -1,33 +1,41 @@
 # sigrank-otel
 
-A local OpenTelemetry receiver for Claude Code, plus a dashboard that scores your usage the way SigRank does (C:I:O pillars, Υ, class). Claude Code sends its telemetry to `127.0.0.1:4318`, the receiver writes it to a file on your machine, and the dashboard reads that file.
+**See where your Claude Code output tokens actually went.**
 
-Status: working prototype (v0.1.0). Known issues are listed in [`docs/audit-2026-10-20.md`](docs/audit-2026-10-20.md).
+`/cost` and usage tools tell you how much you used. This tells you what it became: file text written (code, docs, config), commands that did work (build and test, file operations, git, subagents), read-only looking around, failed tool calls, and a residual it does not guess at. Every number is tagged reported, derived or estimated. Nothing leaves your machine.
+
+The dashboard opens on the Artifact tab: a bar of where your output tokens went (files written, commands that did work, read-only looking around, unattributed), with a screenshot to come.
+<!-- TODO(owner): capture the dashboard on the Artifact tab, 30d window, save as docs/img/artifact-lane.png, then replace the line above with ![Artifact lane: where output tokens went](docs/img/artifact-lane.png) -->
 
 ## Install
 
-Needs Node 18 or newer.
+Needs Node 22.13 or newer.
 
 ```
-npx github:SunrisesIllNeverSee/sigrank-otel-public setup --dry-run   # shows what it would change, writes nothing
-npx github:SunrisesIllNeverSee/sigrank-otel-public setup             # does it
-npx github:SunrisesIllNeverSee/sigrank-otel-public doctor            # checks everything works
+npx github:SunrisesIllNeverSee/sigrank-otel-public setup --dry-run   # shows every change first, writes nothing
+npx github:SunrisesIllNeverSee/sigrank-otel-public setup
 ```
 
-From a clone, `npm install` and then `node src/cli.mjs <command>` works the same way. If the package is installed, the command is `sigrank-otel-cc`.
+Restart Claude Code once, send a prompt, and open http://127.0.0.1:4318/. The dashboard opens on the Artifact tab. If something looks off, run `doctor` the same way (`... doctor`); it checks that the receiver on the port is this install, that autostart points at a stable folder, and that Claude Code is sending data.
 
-`setup` does three things:
+The breakdown fills from telemetry collected after setup, so the first hours or day will look sparse; importing older history (backfill) is switched off until a known issue is fixed (see `docs/KNOWN_ISSUES.md` in the public repo).
 
-1. Backs up `~/.claude/settings.json` once, as `settings.json.sigrank-otel-backup`.
-2. Adds the telemetry keys Claude Code needs to that file's `env` block. Your other settings are not touched.
-3. Starts the receiver at every login: a macOS LaunchAgent (`com.sigrank.otel-cc`) or a Linux `systemd --user` service.
+**What it reads.** It reads `~/.claude/projects` transcripts locally; keeps only counts (class, day, characters, lines). The receiver drops user and account identity fields (`user.*`, `organization.id`) and prompt, response and system-prompt text fields before anything is written. Details and the two optional outbound calls are under [What it stores and sends](#what-it-stores-and-sends).
 
-Then restart Claude Code once and open http://127.0.0.1:4318/.
+Status: working prototype (v0.1.0). MIT licensed.
+
+## How it works
+
+A local OpenTelemetry receiver for Claude Code listens on `127.0.0.1:4318` and writes to a file on your machine. The artifact lane joins each edit and command in your transcripts to Claude Code's own accept/reject/fail decision, fits a tokens-per-character rate on your own requests, and splits reported output tokens accordingly. The dashboard also scores usage the SigRank way (C:I:O pillars, Υ, class) under the other tabs.
+
+## Commands
+
+From a clone, `npm install` and then `node src/cli.mjs <command>` works the same way. If the package is installed, the command is `sigrank-otel-cc`. `setup` backs up `~/.claude/settings.json` once, adds the telemetry keys to its `env` block (other settings untouched), copies the app to `~/.local/share/sigrank-otel/app`, and starts it at every login from there (a macOS LaunchAgent or a Linux `systemd --user` service).
 
 | Command | What it does |
 |---|---|
-| `setup [--dry-run]` | Settings + autostart + prints the dashboard link |
-| `doctor` | Is the receiver up, are the settings in place, how old is the last event, is token-cascade found |
+| `setup [--dry-run] [--port N]` | Settings + autostart + prints the dashboard link |
+| `doctor [--port N]` | Is the receiver on the port this install, is autostart pointing at the stable copy, are the settings in place, how old is the last event, is token-cascade found |
 | `start` | Run the receiver in this terminal (no autostart) |
 | `uninstall [--env]` | Remove autostart. `--env` also removes the telemetry settings (and restores any values the backup had) |
 
@@ -35,11 +43,11 @@ Then restart Claude Code once and open http://127.0.0.1:4318/.
 
 **Stored locally.** Everything goes to `~/.local/share/sigrank-otel/otel.jsonl`. Before a record is written, the receiver drops identity and content fields: `user.*` (email, account id), `organization.id`, prompt text, response text, and system prompt previews (`src/receiver.mjs`, the `DROP` pattern). Session ids, token counts, costs, tool names and timings are kept.
 
-**Sent off the machine.** Only two outbound calls exist:
+**Sent off the machine.** Only two outbound calls exist, and neither happens unless you ask:
 
 | Call | When | What goes out |
 |---|---|---|
-| `POST https://signalaf.com/api/plugins/sigrank/mcp` | When the dashboard's Board view is open (cached 5 min) | A read-only leaderboard query. None of your telemetry is sent. |
+| `POST https://signalaf.com/api/plugins/sigrank/mcp` | Only while the dashboard's opt-in Board tab is open (cached 5 min) | A read-only leaderboard query. None of your telemetry is sent. |
 | `POST https://signalaf.com/api/v1/snapshots` | Only when you press Submit, **and** `allowSubmit` is on in config, **and** you have a sigrank-mcp identity | A signed snapshot of your window totals. Without `allowSubmit` this is a preview that sends nothing. |
 
 Nothing else leaves the machine. The receiver listens on loopback only.
@@ -58,11 +66,11 @@ Settings live in `~/.config/sigrank-otel/config.json`. An environment variable o
 | `cascadePath` | `SIGRANK_OTEL_CASCADE_PATH` | automatic |
 | `retentionDays` | `SIGRANK_OTEL_RETENTION_DAYS` | keep everything |
 | `allowSubmit` | `SIGRANK_OTEL_ALLOW_SUBMIT=1` | off |
-| `mcpPath` | `SIGRANK_OTEL_MCP_PATH` | a local sigrank-mcp checkout (needed only for Submit and the SigRank row) |
+| `mcpPath` | `SIGRANK_OTEL_MCP_PATH` | none. Optional: a local sigrank-mcp checkout, which adds the 7d+ SigRank row and Submit. Without it, scores are computed from the live OTel counts |
 
 `node src/receiver.mjs <port> <file>` overrides the port and output file.
 
-token-cascade (the scoring library) comes from this package's own dependency. If it's missing, the receiver tries `cascadePath` and then a local sigrank-mcp checkout.
+token-cascade (the scoring library) comes from this package's own dependency. If it's missing, the receiver tries `cascadePath` and then the optional sigrank-mcp checkout.
 
 ## Layout
 
@@ -74,17 +82,15 @@ token-cascade (the scoring library) comes from this package's own dependency. If
 | `src/history.mjs` | Daily log (a day ends at 05:00) and milestones |
 | `src/usage.mjs` | Per-model usage windows |
 | `src/extras.mjs` | Υ calculator, model detail, deltas, SVG card, board submit |
-| `src/backfill.mjs` | Imports Claude Code transcripts from before telemetry started (no cost or tool timings, since transcripts don't carry them) |
-| `src/export.mjs` | Builds a single static HTML snapshot of the dashboard with personal fields removed |
+| `src/export.mjs` | Builds a static HTML snapshot of the dashboard with personal fields removed (`--demo`: aggregates only, for hosting) |
 | `src/cli.mjs` | `setup` / `doctor` / `start` / `uninstall` |
-| `src/dashboard.html` | The dashboard (Board · Sessions · Daily · Milestones views) |
+| `src/artifact.mjs` | The artifact lane: reads local transcripts, keeps only class, day, character and line counts |
+| `src/dashboard.html` | The dashboard (Artifact · Sessions · Daily · Milestones · Usage views, plus an opt-in Board) |
 
 ## Docs
 
-- [`docs/audit-2026-10-20.md`](docs/audit-2026-10-20.md): independent audit of labels, numbers and pipeline. This is the known-issues list.
+- [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md): independent audit of labels, numbers and pipeline (the public repo carries a short `KNOWN_ISSUES.md` instead).
 - [`docs/dashboard-map.md`](docs/dashboard-map.md): what each dashboard surface reads.
-- [`docs/TODO.md`](docs/TODO.md): open work.
-- [`docs/superpowers/specs/2026-10-15-claude-otel-destination-design.md`](docs/superpowers/specs/2026-10-15-claude-otel-destination-design.md): original design.
 
 ## Not in this repo
 

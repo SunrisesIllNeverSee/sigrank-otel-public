@@ -1,5 +1,10 @@
 // The owner's SigRank numbers, computed by sigrank itself (tokenpull + token-cascade), not re-derived here.
-// Refreshed in the background every 60s; the dashboard shows these as the primary row.
+// Refreshed in the background every 5 min; the dashboard shows these as the primary row.
+// tokenpull() re-reads every local transcript (~1.2 GB peak, ~7 s CPU), so it runs in a
+// short-lived child process: its memory goes back to the OS when the child exits instead of
+// staying in the receiver's heap.
+import { execFile } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { loadConfig } from './config.mjs';
 import { cascade } from './score.mjs';
 
@@ -7,15 +12,24 @@ const WIN = { 1: '7d', 7: '7d', 30: '30d', 90: '90d', 0: 'all' };
 let state = { at: 0, windows: null, error: null }; let running = false;
 
 async function refresh() {
-  if (running) return; running = true;
+  if (running || !loadConfig().mcpPath) return; running = true;
   try {
-    const { tokenpull } = await import(`${loadConfig().mcpPath}/tokenpull.mjs`);
-    const r = await tokenpull();
+    const r = await runChild(`${loadConfig().mcpPath}/tokenpull.mjs`);
     state = { at: Date.now(), error: null, windows: Object.fromEntries(r.windows.map((w) => [w.window, w])) };
   } catch (e) { state = { ...state, error: e.message }; console.error(`[sigrank] ${e.message}`); }
   finally { running = false; }
 }
-refresh(); setInterval(refresh, 60000).unref();
+function runChild(modPath) {
+  const code = `const { tokenpull } = await import(${JSON.stringify(pathToFileURL(modPath).href)});
+const r = await tokenpull(); process.stdout.write(JSON.stringify({ windows: r.windows }));`;
+  return new Promise((resolve, reject) => {
+    execFile(process.execPath, ['--input-type=module', '-e', code], { maxBuffer: 64 << 20, timeout: 180e3 }, (err, stdout, stderr) => {
+      if (err) return reject(new Error((stderr || err.message).trim().split('\n').pop()));
+      try { resolve(JSON.parse(stdout)); } catch (e) { reject(e); }
+    });
+  });
+}
+refresh(); setInterval(refresh, 300e3).unref();
 
 // Same row shape as score.mjs boardRow so the dashboard renders it unchanged.
 export function sigrankRow(days) {

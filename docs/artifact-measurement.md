@@ -1,4 +1,4 @@
-# Artifact measurement (`derived`, rules version `artifact-derived/4`)
+# Artifact measurement (`derived`, rules version `artifact-derived/5`)
 
 This is what `src/artifact.mjs` and `src/operations.mjs` do today. They answer one question: of the output tokens Claude produced, how many became text written into files, how many went into commands and tool calls, and what is left over. It is a dashboard measurement. It is not a SigRank metric and has no effect on any score, class or board submission.
 
@@ -9,7 +9,8 @@ The artifact lane shows four tiers, each with its own provenance grade:
 | 1 | `reported` | Claude Code's own OpenTelemetry counters: lines added and removed, commits, pull requests, edit decisions by language. Counted by the provider. |
 | 2 | `derived` | The text Claude generated into files, read from the edit payloads in your local transcripts. Chars and lines are exact counts of that text. Tokens are chars times a rate fit from your own data. |
 | 2b | `derived` | The text of the shell commands and MCP calls Claude made (work done by commands, not by file edits), sorted into categories. Counts are exact. Tokens are chars times the same fitted rate as tier 2. |
-| 3 | `estimated` (label: residual · by difference) | Reported output tokens minus the tier-2 tokens minus the tier-2b tokens. Not measured. |
+| 2c | `derived` | The text Claude wrote back to you (assistant text blocks) and, where it is readable, its reasoning text. Characters are exact counts; tokens are chars times the pooled fitted rate. Slices "Talking to you" and "Reasoning". |
+| 3 | `estimated` (label: residual · by difference) | Reported output tokens minus the tier-2, tier-2b and tier-2c tokens. Not measured. |
 
 ## Tier 2: what is counted
 
@@ -103,16 +104,57 @@ The categorizer is a table of rules, not a parser. A command it cannot place is 
 
 **Inline scripts.** A script written inline (`node -e`, `python3 - <<EOF`) is generated code, but a command runs it and it is not written to a file, so it lands in `build-test-run`, not in tier 2 `code`. A file written by `cat > f <<EOF` has its body counted in `file-ops` (see above). Neither is merged into the tier-2 file classes.
 
+## Tier 2c: talking to you and reasoning
+
+The same transcript pass counts the characters of every assistant `text` block (what Claude says to you in chat) and of every `thinking` block that has readable text. Per assistant record the module keeps only the session id, time and those character counts; the text is dropped. Records are de-duplicated by record `uuid`, because resumed and forked sessions copy earlier records into new files.
+
+Tokens = chars times the **pooled** fitted rate (`ratio.text`, the same rate tier 2b uses). That rate was fitted on escaped file text, so for ordinary prose, which packs more characters into a token, it probably overstates. Read "Talking to you" as an upper-leaning estimate. It stays `derived` because the characters are exact and the rate is disclosed.
+
+Reasoning: Claude Code writes many `thinking` blocks with an empty `thinking` field (the content is encrypted and only a signature is kept). Those carry no readable text, so they are counted (`residual.reasoning.opaque` of `blocks`) but not turned into tokens, and their tokens stay in the residual. The "Reasoning" slice is therefore only the readable part, never a guess at the rest. Nothing is imputed for the encrypted blocks.
+
 ## Code share of output and the residual
 
 Reported output tokens exist only from the first live telemetry event, so the ratio is taken over the **paired span** (from the later of the window start and the first live event), like the git counts. A whole-window line is shown separately when the two differ and has no share.
 
 - **Code share of output** = tier-2 code tokens ÷ reported output tokens, over the paired span. Numerator and denominator come from the same sessions: only edits in sessions that have reported API rows in the span are counted. Reported output uses the same population as the dashboard's `ship.outputReported` (reported rows, harness calls excluded). Labelled `derived`, with the method in the hover and this doc one click away.
 - **Per-class shares** (infra, docs, config, other) are computed the same way.
-- **Residual · by difference** = reported output tokens − all tier-2 file-text tokens − all tier-2b operation tokens, inspection included. It holds planning, narration, retries, thinking, the arguments of tools not in tier 2b, the arguments of failed calls, and per-call wrappers, and it is not measured. It is never presented as thinking. If the estimates ever exceed reported output, the residual is floored at 0 and flagged `overrun`. The API also returns `residual.beforeOperations`, the tier-2-only residual, so the change is visible.
+- **Residual · by difference** = reported output tokens − all tier-2 file-text tokens − all tier-2b operation tokens (inspection included) − tier-2c text to you and readable reasoning. It holds planning, retries, reasoning that is not readable, the arguments of tools not in tier 2b, the arguments of failed calls, and per-call wrappers, and it is not measured. It is never presented as thinking. If the estimates ever exceed reported output, the residual is floored at 0 and flagged `overrun` (the slices then sum to more than 100%). The API also returns `residual.beforeOperations` (the tier-2-only residual) and `residual.beforeText` (before tier 2c), so the change is visible.
+- **Slices** (`paired.slices`): `files`, `work`, `look`, `talk`, `reasoning`, `failed`, `resid`, each `{ tokens, share }`. `failed` is carved out of what is left after the other slices (the argument tokens of failed calls sit inside it by construction), so for a span without overrun the seven slices sum to the reported output exactly.
 - **Operation shares** (`shares.operations`) are per category, plus `work` (everything but inspection), `inspection` and `total`, computed over the paired span with the same session pairing as tier 2.
 
 Both shares are volume ratios of where output tokens went. They say nothing about quality, correctness or whether the text was kept.
+
+## Dollars per slice
+
+Each slice carries an estimated `usd` (`paired.slices.<k>.usd`): slice tokens times the **blended output-token price** of the paired span (`paired.price.perMTok`, $ per million). The price is the reported output tokens of each model in the span weighted by that model's output rate in `src/pricing.mjs` (the rates fitted to reported cost where Claude Code reports it, list prices otherwise). Output tokens only: input and cache cost are not in these dollars. Models with no known rate are left out of the average and counted in `price.unpricedTokens`; local models are $0. The slice dollars sum to reported output tokens times the blended price. Graded `estimated`: the token slices are derived, the price is a rate table, and one blended price is applied to every slice even though the mix of models differs between slices.
+
+## Written vs committed
+
+The Artifact page puts the lines written (tier 2, `paired.classes.total.lines`) next to the lines committed (git-local, `/api/git` `paired.added`). They are different things: written counts every write including rewrites and files never committed; committed counts lines added in your non-merge commits in the repos your sessions touched, minus lockfiles, vendored, binary and generated files. The page shows the pair only when both cover the same span (start times within five minutes), and says so when git is off, still counting, or on another span. No ratio is shown, because the two are not the same kind of count.
+
+## Change against the previous window
+
+For the 7, 30 and 90 day windows the API returns `previous`: the same paired block over the equal span just before (`[now - 2d, now - d)`), with its slices and `delta`, each slice's share change in percentage points. It is computed in `src/artifact.mjs` from the same transcripts and reported rows, with sessions paired the same way. `coverage` is the fraction of that earlier span covered by both reported telemetry and transcripts on disk. Below 0.5 (or with no reported output) `previous.available` is false and the page shows nothing, because a share over a thin slice is not comparable. 24h and All have no previous window (`previous` is null). Percentage points are not percent change: 10.8% to 12.0% is ▲1.2 pts.
+
+## By project
+
+`paired.projects` lists where file text and commands (not inspection) went per project: `{ project, files, commands, tokens, share, usd, edits, calls }`, the top 10 by tokens and `others` (count and the same sums) for the rest. The project is the working-directory folder name of the session, resolved by the same lookup the sessions endpoint uses, so the labels match. File tokens use each class's rate and command tokens the pooled rate. Share is of the paired span's reported output. Only the folder name's basename is ever used; a path is never kept. Requests that do not come from localhost get every `project` value replaced by a per-process alias (`project 62fe`) before leaving the receiver, the same masking the sessions endpoint applies, and the dashboard says so in the tooltip.
+
+## Live calls
+
+The live feed tags each call with the category the tables gave it. Claude Code's `tool_result` event carries the tool name, a success flag and the `tool_use_id`, and for MCP calls only a generic name (`mcp_tool`); it carries no command text, server or category. `/api/artifact` returns `liveCalls`, a map from the ids of the newest tool calls of the last three hours to `{ tag, src }`, decided in this order:
+
+1. `failed` when the event says the call failed (`src: event`).
+2. The category from the transcript, joined by `tool_use_id` (`src: transcript`). The newest calls are not in the minute-old read, so a call that still needs the transcript starts a targeted read of just its session's files (only appended bytes, at most every 4 seconds), and it is sorted within seconds instead of at the next minute tick.
+3. A tag saved earlier (`src: saved`): resolved tags are kept in the row index (`calltags`: id, time, category name, pruned after two weeks), so a restart does not lose them. `tool_use_id` itself is kept on every `tool_result` row in the index, however old.
+4. The tool name, where the rules decide it without the transcript (`src: tool`): `writes` for the four file tools, `inspection` (shown as `looks`) for Read, Grep, Glob, LS, WebFetch, WebSearch, ToolSearch and TodoRead, `orchestration` for Agent, Task, Workflow and SendMessage. Other harness tools (skills, scheduling, questions) are `other` with `src: unsorted`: the tables do not sort them.
+5. Otherwise `command` (Bash, Monitor) or `mcp` (an MCP call) with `src: pending`, until the transcript is read.
+
+Only ids and category names are served: never command text, paths or server names.
+
+## The per-day chart
+
+The chart draws one bar for every day of the span, with days that have no activity as zero (the API's `daily` rows only exist for days with edits or calls; the page fills the gaps). Up to 31 days it shows days; a longer window is grouped by week (Monday start), and a window of more than 31 weeks by month. Bars are tokens, split into files written, commands that did work, looking around, and text to you plus readable reasoning. Reported output that no slice explains is not drawn.
 
 ## Limits
 
